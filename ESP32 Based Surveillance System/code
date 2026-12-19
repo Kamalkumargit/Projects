@@ -1,0 +1,273 @@
+#include "esp_camera.h"
+#include <WiFi.h>
+#include "esp_http_server.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
+#include <ESP32Servo.h>
+
+// ====== WiFi (apni details daalo) ======
+const char* ssid     = "YOUR_WIFI_NAME";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// ====== Motor pins (L298N) ======
+#define IN1 12   // Left motors
+#define IN2 13
+#define IN3 15   // Right motors
+#define IN4 14
+
+// ====== Servo ======
+#define SERVO_PIN 2
+Servo camServo;
+int servoAngle = 90;
+
+// ====== AI Thinker ESP32-CAM pins ======
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+httpd_handle_t control_httpd = NULL;
+httpd_handle_t stream_httpd  = NULL;
+
+#define PART_BOUNDARY "123456789000000000000987654321"
+static const char* STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
+static const char* STREAM_BOUNDARY     = "\r\n--" PART_BOUNDARY "\r\n";
+static const char* STREAM_PART         = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+
+// ====== Web page ======
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Surveillance Rover</title>
+<style>
+  body{font-family:Arial;text-align:center;background:#111;color:#eee;margin:0;padding:10px;
+       -webkit-user-select:none;user-select:none;touch-action:manipulation}
+  img{width:100%;max-width:480px;border:2px solid #444;border-radius:8px}
+  .grid{display:grid;grid-template-columns:repeat(3,90px);gap:10px;justify-content:center;margin:15px 0}
+  button{height:70px;font-size:18px;border:none;border-radius:12px;background:#2a7de1;color:#fff}
+  button:active{background:#1b4f96}
+  .stop{background:#d9363e}
+  input[type=range]{width:80%;max-width:350px}
+</style>
+</head>
+<body>
+  <h2>ESP32 Surveillance Rover</h2>
+  <img id="stream" src="">
+  <div class="grid">
+    <div></div>
+    <button id="f">&#9650;</button>
+    <div></div>
+    <button id="l">&#9664;</button>
+    <button id="s" class="stop">STOP</button>
+    <button id="r">&#9654;</button>
+    <div></div>
+    <button id="b">&#9660;</button>
+    <div></div>
+  </div>
+  <p>Camera Servo: <span id="ang">90</span>&deg;</p>
+  <input type="range" id="servo" min="0" max="180" value="90">
+
+<script>
+  document.getElementById('stream').src = window.location.protocol + '//' + window.location.hostname + ':81/stream';
+
+  function send(go){ fetch('/action?go=' + go).catch(()=>{}); }
+
+  function bindBtn(id, cmd){
+    const el = document.getElementById(id);
+    const start = e => { e.preventDefault(); send(cmd); };
+    const end   = e => { e.preventDefault(); send('stop'); };
+    el.addEventListener('mousedown', start);
+    el.addEventListener('touchstart', start);
+    el.addEventListener('mouseup', end);
+    el.addEventListener('mouseleave', end);
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', end);
+  }
+  bindBtn('f','forward'); bindBtn('b','backward');
+  bindBtn('l','left');    bindBtn('r','right');
+  document.getElementById('s').addEventListener('click', ()=>send('stop'));
+
+  const slider = document.getElementById('servo');
+  slider.addEventListener('input', ()=>{
+    document.getElementById('ang').innerText = slider.value;
+    fetch('/action?angle=' + slider.value).catch(()=>{});
+  });
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ====== Motor control ======
+void stopMotors() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
+void moveForward() {
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+}
+void moveBackward() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
+}
+void turnLeft() {
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+}
+void turnRight() {
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+}
+
+// ====== HTTP handlers ======
+static esp_err_t index_handler(httpd_req_t *req) {
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+}
+
+static esp_err_t action_handler(httpd_req_t *req) {
+  char query[64];
+  char value[16];
+
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    if (httpd_query_key_value(query, "go", value, sizeof(value)) == ESP_OK) {
+      if      (!strcmp(value, "forward"))  moveForward();
+      else if (!strcmp(value, "backward")) moveBackward();
+      else if (!strcmp(value, "left"))     turnLeft();
+      else if (!strcmp(value, "right"))    turnRight();
+      else                                 stopMotors();
+    }
+    if (httpd_query_key_value(query, "angle", value, sizeof(value)) == ESP_OK) {
+      servoAngle = constrain(atoi(value), 0, 180);
+      camServo.write(servoAngle);
+    }
+  }
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, "OK", 2);
+}
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+  camera_fb_t *fb = NULL;
+  esp_err_t res = ESP_OK;
+  char part_buf[64];
+
+  res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
+  if (res != ESP_OK) return res;
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+  while (true) {
+    fb = esp_camera_fb_get();
+    if (!fb) {
+      res = ESP_FAIL;
+    } else {
+      size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, fb->len);
+      res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
+      if (res == ESP_OK) res = httpd_resp_send_chunk(req, part_buf, hlen);
+      if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+      esp_camera_fb_return(fb);
+    }
+    if (res != ESP_OK) {
+      stopMotors();   // client disconnect ho to rover ruk jaye
+      break;
+    }
+  }
+  return res;
+}
+
+void startServers() {
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 80;
+
+  httpd_uri_t index_uri  = { "/",       HTTP_GET, index_handler,  NULL };
+  httpd_uri_t action_uri = { "/action", HTTP_GET, action_handler, NULL };
+  httpd_uri_t stream_uri = { "/stream", HTTP_GET, stream_handler, NULL };
+
+  if (httpd_start(&control_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(control_httpd, &index_uri);
+    httpd_register_uri_handler(control_httpd, &action_uri);
+  }
+
+  config.server_port += 1;   // 81
+  config.ctrl_port   += 1;
+  if (httpd_start(&stream_httpd, &config) == ESP_OK) {
+    httpd_register_uri_handler(stream_httpd, &stream_uri);
+  }
+}
+
+void setup() {
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);  // brownout reset disable
+  Serial.begin(115200);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  stopMotors();
+
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_7;   // servo se conflict na ho
+  config.ledc_timer   = LEDC_TIMER_3;
+  config.pin_d0 = Y2_GPIO_NUM;  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk  = XCLK_GPIO_NUM;
+  config.pin_pclk  = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href  = HREF_GPIO_NUM;
+  config.pin_sscb_sda = SIOD_GPIO_NUM;
+  config.pin_sscb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn  = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+
+  if (psramFound()) {
+    config.frame_size   = FRAMESIZE_VGA;
+    config.jpeg_quality = 12;
+    config.fb_count     = 2;
+  } else {
+    config.frame_size   = FRAMESIZE_QVGA;
+    config.jpeg_quality = 15;
+    config.fb_count     = 1;
+  }
+
+  if (esp_camera_init(&config) != ESP_OK) {
+    Serial.println("Camera init failed!");
+    return;
+  }
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  camServo.setPeriodHertz(50);
+  camServo.attach(SERVO_PIN, 500, 2400);
+  camServo.write(servoAngle);
+
+  WiFi.begin(ssid, password);
+  Serial.print("WiFi connecting");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected!");
+  Serial.print("Browser me ye kholo: http://");
+  Serial.println(WiFi.localIP());
+
+  startServers();
+}
+
+void loop() {
+  delay(1000);
+}
