@@ -5,22 +5,22 @@
 #include "soc/rtc_cntl_reg.h"
 #include <ESP32Servo.h>
 
-// ====== WiFi (apni details daalo) ======
-const char* ssid     = "YOUR_WIFI_NAME";
-const char* password = "YOUR_WIFI_PASSWORD";
 
-// ====== Motor pins (L298N) ======
+const char* ssid     = "***********";
+const char* password = "***********";
+
+
 #define IN1 12   // Left motors
 #define IN2 13
 #define IN3 15   // Right motors
 #define IN4 14
 
-// ====== Servo ======
+
 #define SERVO_PIN 2
 Servo camServo;
 int servoAngle = 90;
 
-// ====== AI Thinker ESP32-CAM pins ======
+
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
